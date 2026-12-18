@@ -1,0 +1,1327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DjVu reader</title>
+<meta name="claude:search" content="A web reader for DjVu documents and scanned books. Open or drop a .djvu file and read it as single pages or as a two-page spread with the cover on its own, turning pages with a real-time page-curl animation by dragging, clicking, swiping or using the keyboard. Pages are decoded in the browser and pre-rendered in the background so fast flipping has no delay. Similar to DjView or an e-book page-flip viewer.">
+<link rel="preload" href="lib/simd128/djvu_rs_bg.wasm" as="fetch" type="application/wasm" crossorigin>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<script>/* fonts load without holding up the first paint */{const l=document.createElement('link');l.rel='stylesheet';l.href='https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,500;7..72,600&family=Source+Sans+3:wght@400;600&display=swap';document.head.appendChild(l);}</script>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e6e0d6,#181512);--bar:light-dark(#f3efe8,#221e1a);--ink:light-dark(#1f1a15,#ece5da);--mute:light-dark(#6b6157,#a2978a);--line:light-dark(#d3cabd,#3a332c);--acc:light-dark(#a8322a,#e0685c);--glow:light-dark(rgba(255,250,240,.9),rgba(255,214,160,.07))}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Source Sans 3",system-ui,sans-serif;overflow:hidden;display:flex;flex-direction:column;-webkit-tap-highlight-color:transparent}
+button,input{font:inherit;color:inherit}
+button{background:none;border:1px solid var(--line);border-radius:8px;min-height:40px;padding:0 12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+button:hover{border-color:var(--mute)}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+header{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--bar);border-bottom:1px solid var(--line);flex-wrap:wrap;transition:opacity .3s}
+header h1{font:600 19px/1.1 Literata,Georgia,serif;margin:0;white-space:nowrap}
+#name{color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 120px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;border-radius:0;min-height:38px}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+#coverBtn[aria-pressed=true]{border-color:var(--acc);color:var(--acc)}
+.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.primary:hover{border-color:var(--acc);filter:brightness(1.08)}
+.hide-sm{display:inline}
+@media(max-width:640px){.hide-sm{display:none}header h1{display:none}header{gap:6px;flex-wrap:nowrap}header button{padding:0 9px}}
+@media(max-width:420px){#name{flex:1 1 0;font-size:14px}}
+</style>
+<header id="top">
+  <h1>DjVu reader</h1>
+  <button class="primary" id="openBtn" title="Open a DjVu file (O)"><svg class="i" viewBox="0 0 24 24"><path d="M4 19V6a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v2"/><path d="M4 19l3-8h15l-3 8z"/></svg>Open</button>
+  <span id="name"></span>
+  <div class="seg" role="group" aria-label="Page layout">
+    <button id="singleBtn" aria-pressed="false" title="One page (D)"><svg class="i" viewBox="0 0 24 24"><rect x="7" y="4" width="10" height="16" rx="1"/></svg><span class="hide-sm">Single</span></button>
+    <button id="spreadBtn" aria-pressed="true" title="Two-page spread (D)"><svg class="i" viewBox="0 0 24 24"><rect x="2.5" y="5" width="9.5" height="14" rx="1"/><rect x="12" y="5" width="9.5" height="14" rx="1"/></svg><span class="hide-sm">Spread</span></button>
+  </div>
+  <button id="coverBtn" aria-pressed="true" title="Show the first page on its own, like a book cover (C)"><svg class="i" viewBox="0 0 24 24"><path d="M6 3h11a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H6z"/><path d="M9 3v18"/></svg><span class="hide-sm">Cover alone</span></button>
+  <button id="fsBtn" title="Full screen (F)" aria-label="Full screen"><svg class="i" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+  <input type="file" id="file" accept=".djvu,.djv,image/vnd.djvu,image/x-djvu" hidden>
+</header>
+
+<style>
+#stage{position:relative;flex:1;overflow:hidden;background:radial-gradient(ellipse 70% 60% at 50% 45%,var(--glow),transparent 70%);touch-action:none;user-select:none;-webkit-user-select:none}
+#book{position:absolute;inset:0;width:100%;height:100%;display:block}
+#empty{position:absolute;inset:0;display:grid;place-items:center;padding:20px;text-align:center}
+#empty .card{max-width:520px;display:grid;justify-items:center;gap:14px}
+#empty svg.art{width:min(380px,80vw);height:auto}
+#empty h2{font:600 clamp(30px,5vw,44px)/1.05 Literata,Georgia,serif;margin:0}
+#empty p{margin:0;color:var(--mute)}
+#empty .keys{font-size:14px}
+kbd{font:inherit;font-size:13px;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:0 5px}
+#drop{position:absolute;inset:12px;border:2px dashed var(--acc);border-radius:16px;display:none;place-items:center;font:600 24px Literata,serif;color:var(--acc);background:color-mix(in srgb,var(--bg) 80%,transparent);pointer-events:none}
+#stage.over #drop{display:grid}
+#msg{position:absolute;left:50%;top:16px;transform:translateX(-50%);background:var(--bar);border:1px solid var(--line);border-radius:10px;padding:8px 14px;display:none;max-width:90%}
+</style>
+<main id="stage">
+  <canvas id="book" aria-label="Book pages"></canvas>
+  <div id="empty">
+    <div class="card">
+      <svg class="art" viewBox="0 0 380 220" aria-hidden="true">
+        <defs>
+          <linearGradient id="gl" x1="0" x2="1"><stop offset="0" stop-color="#fffdf7"/><stop offset=".85" stop-color="#f1eadd"/><stop offset="1" stop-color="#d9cfbf"/></linearGradient>
+          <linearGradient id="gr" x1="0" x2="1"><stop offset="0" stop-color="#d9cfbf"/><stop offset=".12" stop-color="#f4eee3"/><stop offset="1" stop-color="#fffdf7"/></linearGradient>
+          <linearGradient id="gc" x1="0" x2="1" y1="0" y2="1"><stop offset="0" stop-color="#e8decd"/><stop offset="1" stop-color="#fffaf0"/></linearGradient>
+        </defs>
+        <ellipse cx="190" cy="205" rx="170" ry="10" fill="#000" opacity=".18"/>
+        <path d="M30 30 L190 40 L190 200 L30 192Z" fill="url(#gl)"/>
+        <path d="M190 40 L350 30 L350 192 L190 200Z" fill="url(#gr)"/>
+        <g stroke="#9a8f80" stroke-width="3" opacity=".55">
+          <path d="M52 62h112M52 76h104M52 90h116M52 104h96M52 118h110M52 132h100M52 146h112M52 160h80"/>
+          <path d="M212 66h110M212 80h96M212 94h112M212 108h100"/>
+        </g>
+        <path d="M350 192 C300 178 268 150 262 118 C298 128 330 150 350 192Z" fill="url(#gc)" stroke="#cbbfa9"/>
+        <path d="M350 192 L262 118 L262 192Z" fill="#000" opacity=".06"/>
+        <path d="M184 40 h12 v172 l-6 -8 -6 8z" fill="#a8322a"/>
+      </svg>
+      <h2>Open a DjVu book</h2>
+      <p>Pick a <b>.djvu</b> file or drop one anywhere on this page. It stays on your device: pages are decoded right here in the browser.</p>
+      <button class="primary" id="openBtn2">Choose a file</button>
+      <p class="keys"><kbd>←</kbd> <kbd>→</kbd> turn pages · drag a page corner to curl it · <kbd>D</kbd> single or spread · <kbd>C</kbd> cover · <kbd>F</kbd> full screen · pinch or double-click to zoom</p>
+    </div>
+  </div>
+  <div id="drop">Drop to open</div>
+  <div id="msg" role="status"></div>
+</main>
+
+<style>
+footer{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--bar);border-top:1px solid var(--line);transition:opacity .3s}
+footer button{width:44px;justify-content:center;padding:0}
+#scrub{flex:1;accent-color:var(--acc);height:28px;cursor:pointer}
+#pos{display:flex;align-items:center;gap:6px;color:var(--mute);white-space:nowrap;font-variant-numeric:tabular-nums}
+#pageIn{width:4.5em;font-size:16px;text-align:center;border:1px solid var(--line);border-radius:6px;background:transparent;min-height:36px}
+#status{font-size:13px;color:var(--mute);white-space:nowrap}
+#tip{position:fixed;bottom:62px;transform:translateX(-50%);background:var(--bar);border:1px solid var(--line);border-radius:8px;padding:6px;display:none;pointer-events:none;text-align:center;font-size:13px;box-shadow:0 6px 20px rgba(0,0,0,.25)}
+#tip canvas{display:block;margin:0 auto 4px}
+/* fullscreen: the bars float over the bottom edge and slide away, so the pages get the whole screen */
+body.fs header,body.fs footer{position:fixed;left:0;right:0;z-index:5;transition:transform .32s cubic-bezier(.2,.8,.2,1),box-shadow .32s;transform:translateY(calc(var(--bh,120px) + 8px))}
+body.fs header{bottom:0;border-bottom:0;border-top:1px solid var(--line);padding-bottom:max(8px,env(safe-area-inset-bottom))}
+body.fs footer{bottom:var(--hh,56px)}
+body.fs.bars header,body.fs.bars footer{transform:none}
+body.fs.bars footer{box-shadow:0 -8px 24px rgba(0,0,0,.18)}
+@media(max-width:560px){#status{display:none}}
+</style>
+<footer id="bottom">
+  <button id="prevBtn" aria-label="Previous page"><svg class="i" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+  <input type="range" id="scrub" min="1" max="1" value="1" aria-label="Go to page" disabled>
+  <span id="pos"><input id="pageIn" inputmode="numeric" aria-label="Page number" disabled> <span id="total">/ 0</span></span>
+  <span id="status"></span>
+  <button id="zoomBtn" style="display:none;width:auto;padding:0 10px" title="Back to 100% (0)">100%</button>
+  <button id="nextBtn" aria-label="Next page"><svg class="i" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+</footer>
+<div id="tip"><canvas id="tipCv" width="90" height="120"></canvas><span id="tipTx"></span></div>
+
+<script src="gl-renderer.js"></script>
+<script>
+{
+const $ = (id) => document.getElementById(id);
+const stage = $('stage');
+let cv = $('book');
+// GPU renderer first; plain canvas drawing if WebGL isn't available
+let R = null;
+try { R = window.makeGLRenderer ? window.makeGLRenderer(cv) : null; } catch (e) { R = null; }
+if (!R) { const c = cv.cloneNode(); cv.replaceWith(c); cv = c; }
+const ctx = R ? null : cv.getContext('2d');
+let texP = [], upQ = [], glLost = false;
+// Zoom tier (GPU renderer only): sharp 2x+ copies of the current, next and previous spread, prepared quietly in
+// the background so a double-tap or pinch is sharp at once and stays sharp after turning a page.
+let hz = [], lastInput = 0;
+for (const t of ['pointerdown', 'wheel', 'keydown']) addEventListener(t, () => { lastInput = performance.now(); }, true);
+addEventListener('pointermove', (e) => { if (e.buttons || e.pointerType === 'touch') lastInput = performance.now(); }, true);
+const shCv = document.createElement('canvas'), shx = shCv.getContext('2d');   // low-res layer for moving shadows
+let sprite = null, SPM = 0;                                                    // pre-blurred page shadow
+const warm = [];                                                               // bitmaps not yet drawn once (GPU upload)
+const SH = 0.25;
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('djvur.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('djvur.' + k, JSON.stringify(v)); } catch {} }
+};
+const PAPER = '#fffdf9';
+
+// ---------- state ----------
+let doc = null;          // {n, sizes, aspect, name, key}
+let gen = 0;
+let spreads = [], cur = 0;
+let mode = store.get('mode', null);           // 'single' | 'spread'
+let cover = store.get('cover', true);
+let prev = [], hi = [], failed = [], hiBytes = 0, prevDone = 0;
+const inflight = new Set();
+let PREV_H = 280;
+// performance marks (visible in the browser's performance tools as djvur:*)
+let pm = {};
+function mark(name, again) { if (pm[name] && !again) return; pm[name] = true; try { performance.mark('djvur:' + name); } catch {} }
+
+// layout (CSS px)
+let cssW = 0, cssH = 0, dpr = 1, pw = 0, ph = 0, top = 0, spineX = 0;
+
+// ---------- workers ----------
+let workers = [];
+let curFile = null, fileBufP = null;
+const mobile = matchMedia('(pointer:coarse)').matches || (navigator.deviceMemory && navigator.deviceMemory <= 4);
+const nCores = Math.max(1, Math.min(mobile ? 3 : 6, (navigator.hardwareConcurrency || 4) - 1));
+const BUDGET = (mobile ? 160 : 420) * 1024 * 1024;
+let bppEst = 4;   // bytes per pixel of full-size pages so far (1 for black-and-white books, 4 for colour)
+
+// Compile the decoder once, as soon as the page starts, and hand the compiled module to every worker.
+const SIMD_PROBE = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,22,1,20,0,253,12,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,11]);
+const wasmModP = (async () => {
+  try {
+    if (window.__offline) return await WebAssembly.compile(window.__offline.wasm());
+    const v = WebAssembly.validate(SIMD_PROBE) ? 'simd128' : 'scalar';
+    const url = new URL('lib/' + v + '/djvu_rs_bg.wasm', location.href);
+    try { return await WebAssembly.compileStreaming(fetch(url)); }
+    catch { const r = await fetch(url); return await WebAssembly.compile(await r.arrayBuffer()); }
+  } catch { return null; }
+})();
+
+function spawn(n) {
+  for (const W of workers) W.w.terminate();
+  workers = [];
+  for (let i = 0; i < n; i++) {
+    const W = { w: new Worker('reader-worker.js', { type: 'module' }), ready: false, job: null, opened: false, cache: [] };
+    W.ready$ = new Promise((res, rej) => { W.res = res; W.rej = rej; });
+    W.ready$.catch(() => {});
+    W.w.onmessage = (e) => onMsg(W, e.data);
+    W.w.onerror = (e) => { e.preventDefault(); W.rej(new Error(e.message || 'Worker failed to start')); };
+    wasmModP.then((mod) => {
+      try { W.w.postMessage({ type: 'init', module: mod || undefined }); }
+      catch { W.w.postMessage({ type: 'init' }); }   // browser can't pass compiled modules: the worker loads it itself
+    });
+    workers.push(W);
+  }
+}
+
+function srcOf(m) { return m.gray ? { gray: m.gray, w: m.w, h: m.hh } : m.bmp; }
+function closeSrc(s) { if (s && s.close) s.close(); }
+
+function onMsg(W, m) {
+  if (m.type === 'ready') { W.ready = true; W.res(); if (workers.every(w => w.ready)) mark('ready'); return; }
+  if (m.type === 'fatal') { W.rej(new Error(m.msg)); return; }
+  if (m.gen !== gen) {
+    closeSrc(m.bmp);
+    if (m.type === 'done') { W.job = null; pump(); }
+    return;
+  }
+  if (m.type === 'opened') { W.opened = true; if (W.onOpen) { W.onOpen(m); W.onOpen = null; } pump(); return; }
+  if (m.type === 'openfail') { if (W.onOpen) { W.onOpen(m); W.onOpen = null; } return; }
+  if (m.type === 'needbuf') {   // this worker couldn't read the file itself: read it here once and send a copy
+    (fileBufP ||= curFile.arrayBuffer()).then((b) => {
+      if (m.gen !== gen) return;
+      const copy = b.slice(0);
+      W.w.postMessage({ type: 'open', gen: m.gen, buf: copy, sizes: m.sizes }, [copy]);
+    }, (e) => { if (W.onOpen) { W.onOpen({ type: 'openfail', msg: 'the file could not be read (' + (e && e.message || e) + ')' }); W.onOpen = null; } });
+    return;
+  }
+  if (m.type === 'done') { W.job = null; pump(); return; }
+  if (!m.more) inflight.delete(m.kind + m.page);
+  const p = m.page;
+  if (m.type === 'page') {
+    const src = srcOf(m);
+    if (m.kind === 'd') {
+      if (det[p]) freeD(det[p]);
+      if (!visible().includes(p)) { det[p] = null; }
+      else { const e = { src, tex: null, h: m.h, uv: m.region }; det[p] = e; upQ.push({ kind: 'd', p, e }); }
+    } else if (m.kind === 'z') {
+      if (hz[p]) freeZ(hz[p]);
+      if (!zoomPages().includes(p)) { closeSrc(src); hz[p] = null; }
+      else { const e = { src, tex: null, h: m.h }; hz[p] = e; upQ.push({ kind: 'z', p, e }); }
+    } else if (m.kind === 'p') {
+      if (prev[p]) prev[p].close(); else prevDone++;
+      prev[p] = src;
+      if (R) upQ.push({ kind: 'p', p, e: src }); else warm.push(src);
+    } else {
+      const old = hi[p];
+      if (old) freeHi(old);
+      const bytes = m.gray ? m.w * m.hh : src.width * src.height * 4;
+      bppEst = bppEst * 0.8 + (m.gray ? 1 : 4) * 0.2;
+      const e = { bmp: src, tex: null, h: m.h, bytes, partial: !!m.partial };
+      hi[p] = e;
+      if (R) upQ.push({ kind: 'h', p, e }); else warm.push(src);
+      hiBytes += bytes;
+      evict();
+    }
+    if (warm.length > 40) warm.splice(0, warm.length - 40);
+    if (R) scheduleUploads();
+    else if (visible().includes(p) || !anim) dirty();
+  } else if (m.type === 'pagefail') {
+    if (m.kind === 'p' || m.kind === 'h') { failed[p] = true; if (m.kind === 'p') prevDone++; if (visible().includes(p)) dirty(); }
+    else if (m.kind === 'z') hz[p] = { src: null, tex: null, h: 1e9 };       // don't retry
+    else if (m.kind === 'd') det[p] = { src: null, tex: null, h: 1e9, uv: [0, 0, 1, 1] };
+  }
+  showStatus();
+}
+
+function anchor() {
+  const s = spreads[turn ? turn.to : cur];
+  if (!s) return 0;
+  return s.left ?? s.right ?? 0;
+}
+function hiNeed() {
+  const z = R ? 1 : zNeed;   // with the GPU renderer, zoom detail comes from the zoom tier and detail regions
+  const cap = Math.min(z > 1.01 && !mobile ? 4800 : 3200, R ? R.maxTex / Math.max(1, doc ? doc.aspect : 1) : 4096);
+  return Math.min(cap, Math.max(256, Math.ceil(ph * dpr * z / 128) * 128));
+}
+function zoomNeed() {   // the zoom tier is exactly 2x: deeper zoom uses detail regions
+  const cap = Math.min(mobile ? 3200 : 4800, R ? R.maxTex / Math.max(1, doc ? doc.aspect : 1) : 4096);
+  return Math.min(cap, Math.max(256, Math.ceil(ph * dpr * 2 / 128) * 128));
+}
+function zoomPages() {   // pages of the current spread, then the next, then the previous
+  const out = [];
+  for (const si of [cur, cur + 1, cur - 1]) {
+    const sp = spreads[si]; if (!sp) continue;
+    for (const p of [sp.left, sp.right]) if (p != null && !out.includes(p)) out.push(p);
+  }
+  return out;
+}
+function trimZoom() {
+  const keep = new Set(zoomPages());
+  if (turn) { for (const si of [turn.from, turn.to]) { const sp = spreads[si]; if (sp) { keep.add(sp.left); keep.add(sp.right); } } }
+  hz.forEach((e, p) => { if (e && !keep.has(p)) { freeZ(e); hz[p] = null; } });
+  const vis = new Set(visible());
+  det.forEach((e, p) => { if (e && !vis.has(p)) { freeD(e); det[p] = null; } });
+}
+function freeZ(e) { closeSrc(e.src); e.src = null; if (e.tex) { R.free(e.tex); e.tex = null; } }
+const freeD = freeZ;
+function hiWin() {
+  const need = hiNeed(), each = need * need * (doc ? doc.aspect : .7) * bppEst;
+  return Math.max(1, Math.min(mode === 'spread' ? 8 : 5, Math.floor(BUDGET / each / 2) - 1));
+}
+
+// Deep zoom (past 2x): render just the part of each page that is on screen, at exactly the zoom's sharpness.
+let det = [];
+function detailWant() {
+  if (!R || !doc || turn || anim || zoomBusy || pinch || Z <= 2.05) return [];
+  const s = spreads[cur]; if (!s) return [];
+  const vx0 = -T.x / Z - spineX, vx1 = (cssW - T.x) / Z - spineX, vy0 = -T.y / Z - top, vy1 = (cssH - T.y) / Z - top;
+  const want = [];
+  for (const p of [s.left, s.right]) {
+    if (p == null || failed[p] || !doc.sizes[p]) continue;
+    const x0 = p === s.left && mode === 'spread' ? -pw : 0;
+    const [w0, h0] = doc.sizes[p], k = Math.min(pw / w0, ph / h0), iw = w0 * k, ih = h0 * k;
+    const ix = x0 + (pw - iw) / 2, iy = (ph - ih) / 2;
+    const a = Math.max(vx0, ix), b = Math.min(vx1, ix + iw), c = Math.max(vy0, iy), d = Math.min(vy1, iy + ih);
+    if (b <= a || d <= c) continue;
+    const u0 = (a - ix) / iw, u1 = (b - ix) / iw, v0 = (c - iy) / ih, v1 = (d - iy) / ih;
+    const need = Math.ceil(ih * dpr * Z / 64) * 64;
+    const e = det[p];
+    if (e && (inflight.has('d' + p) || (e.h >= need * 0.9 && u0 >= e.uv[0] - 1e-4 && v0 >= e.uv[1] - 1e-4 &&
+        u1 <= e.uv[0] + e.uv[2] + 1e-4 && v1 <= e.uv[1] + e.uv[3] + 1e-4))) continue;
+    if (inflight.has('d' + p)) continue;
+    const mu = (u1 - u0) * 0.15, mv = (v1 - v0) * 0.15;   // a margin, so small pans need nothing new
+    let r = [Math.max(0, u0 - mu), Math.max(0, v0 - mv)];
+    r.push(Math.min(1, u1 + mu) - r[0], Math.min(1, v1 + mv) - r[1]);
+    const maxSide = R.maxTex * 0.95, W = need * w0 / h0;
+    if (r[2] * W > maxSide || r[3] * need > maxSide) continue;
+    want.push({ p, o: { kind: 'd', h: need, region: r } });
+  }
+  return want;
+}
+
+// Picks the next job for a free worker. A job is one page with every size it needs right now,
+// so the page is decoded once; pages the worker decoded recently are preferred.
+function nextJob(W) {
+  const dw = detailWant();
+  if (dw.length) return { p: dw[0].p, outs: [dw[0].o] };
+  const c = anchor(), need = hiNeed(), win = hiWin(), n = doc.n;
+  const zn = zoomNeed(), zp = R ? zoomPages() : [];
+  const zFree = R && ![...inflight].some(k => k[0] === 'z');   // one zoom-tier job at a time
+  const vis = spreads[cur] ? [spreads[cur].left, spreads[cur].right] : [];
+  let best = null, bs = Infinity;
+  const consider = (p) => {
+    if (failed[p]) return;
+    const d = Math.abs(p - c);
+    let s = Infinity;
+    const outs = [];
+    if (!prev[p] && !inflight.has('p' + p)) { outs.push({ kind: 'p', h: PREV_H }); s = Math.min(s, d <= 1 ? -1 : d + 4); }
+    if (d <= win) {
+      const e = hi[p];
+      const near = d <= (mode === 'spread' ? 3 : 1);   // this spread and the next/previous one
+      if ((!e || e.h < need * 0.9 || e.h > need * 1.7 || (e.partial && near)) && !inflight.has('h' + p)) {
+        // farther pages get the quick coarse version (colour pages only); it becomes full as you get close
+        outs.push(near ? { kind: 'h', h: need } : { kind: 'h', h: need, coarseOnly: true });
+        s = Math.min(s, d * 3);
+      }
+    }
+    const zi = zp.indexOf(p);
+    if (zi >= 0 && zFree && !(hz[p] && hz[p].h >= zn * 0.9) && !inflight.has('z' + p)) {
+      const zs = zoomed() && vis.includes(p) ? -1 : (prevDone < doc.n ? 40 : 5) + zi * 2;   // after the previews, unless zoomed
+      if (outs.length || zs < bs) { outs.push({ kind: 'z', h: zn }); s = Math.min(s, zs); }
+    }
+    if (!outs.length) return;
+    const hOut = outs.find(o => o.kind === 'h');
+    if (hOut && vis.includes(p) && !hi[p]) hOut.coarse = true;   // on screen, nothing sharp yet: coarse pass first
+    // render the page image first so the small preview can be scaled from it instead of decoded again
+    if (hOut && (hOut.coarse || hOut.coarseOnly)) outs.sort((a, b) => (a.kind === 'h' ? -1 : b.kind === 'h' ? 1 : 0));
+    if (W.cache.includes(p)) s -= 2;
+    if (s < bs) { bs = s; best = { p, outs }; }
+  };
+  for (let p = 0; p < n; p++) consider(p);
+  return best;
+}
+
+function pump() {
+  if (!doc) return;
+  for (const W of workers) {
+    if (!W.opened || W.job) continue;
+    const j = nextJob(W);
+    if (!j) return;
+    W.job = j;
+    for (const o of j.outs) inflight.add(o.kind + j.p);
+    W.cache = [j.p, ...W.cache.filter(x => x !== j.p)].slice(0, 4);
+    W.w.postMessage({ type: 'render', gen, page: j.p, outs: j.outs, gray: !!R });
+  }
+}
+
+function freeHi(e) {
+  hiBytes -= e.bytes;
+  closeSrc(e.bmp); e.bmp = null;
+  if (e.tex) { R.free(e.tex); e.tex = null; }
+}
+function getTex(i) {
+  if (i == null) return null;
+  const z = hz[i];
+  if (Z > 1.01 && z && z.tex) return z.tex;
+  const e = hi[i];
+  return (e && e.tex) || (z && z.tex) || texP[i] || null;
+}
+function detFor(i) { const e = det[i]; return Z > 1.9 && e && e.tex ? e : null; }
+// Upload decoded pages to the GPU a few at a time. Big uploads wait until no page is turning,
+// so a texture upload never lands in the middle of an animation.
+// Runs on its own timer (not as part of drawing): the screen is redrawn only when a texture for a
+// page that is actually on screen arrives.
+let upT = 0;
+function scheduleUploads(ms = 0) {
+  if (!R || upT) return;
+  upT = setTimeout(() => { upT = 0; if (uploads()) dirty(); }, ms);
+}
+function uploads() {
+  if (!R || glLost || !upQ.length) return false;
+  let changed = false;
+  const busy = !!turn || zoomBusy || !!pinch || !!zoomAnim;
+  const vis = new Set(visible());
+  let n = 0, zUp = false;
+  for (const pass of [true, false]) {
+    for (let i = 0; i < upQ.length && n < (busy ? 4 : 3); ) {
+      const it = upQ[i];
+      if (pass && !vis.has(it.p)) { i++; continue; }
+      if (busy && it.kind !== 'p') { i++; continue; }
+      // big zoom textures go up only when you've paused (or are zoomed and waiting for them), one at a time
+      if (it.kind === 'z' && (zUp || (!zoomed() && performance.now() - lastInput < 450))) { i++; continue; }
+      upQ.splice(i, 1);
+      if (it.kind === 'z' || it.kind === 'd') {
+        const store = it.kind === 'z' ? hz : det;
+        if (store[it.p] !== it.e || !it.e.src) continue;
+        it.e.tex = R.upload(it.e.src, it.kind === 'z'); closeSrc(it.e.src); it.e.src = null; n++;
+        if (it.kind === 'z') zUp = true;
+      } else if (it.kind === 'p') {
+        if (prev[it.p] !== it.e) continue;
+        if (texP[it.p]) R.free(texP[it.p]);
+        texP[it.p] = R.upload(it.e, false); n++;
+      } else {
+        if (hi[it.p] !== it.e || !it.e.bmp) continue;
+        it.e.tex = R.upload(it.e.bmp, false); closeSrc(it.e.bmp); it.e.bmp = null; n++;
+      }
+      if (vis.has(it.p)) changed = true;
+    }
+  }
+  if (upQ.length) scheduleUploads(upQ.every(it => it.kind === 'z' || (busy && it.kind !== 'p')) ? 150 : 0);
+  return changed;
+}
+function evict() {
+  if (hiBytes <= BUDGET) return;
+  const c = anchor();
+  const list = hi.map((e, p) => e ? p : -1).filter(p => p >= 0).sort((a, b) => Math.abs(b - c) - Math.abs(a - c));
+  for (const p of list) {
+    if (hiBytes <= BUDGET || Math.abs(p - c) <= 1) break;
+    if (visible().includes(p)) continue;
+    freeHi(hi[p]); hi[p] = null;
+  }
+}
+
+function showStatus() {
+  if (!doc) { $('status').textContent = ''; return; }
+  $('status').textContent = prevDone < doc.n ? `Preparing pages ${prevDone} / ${doc.n}` : '';
+  if (prevDone >= doc.n) mark('previews');
+}
+
+// ---------- opening ----------
+function say(t, ms) {
+  const m = $('msg'); m.textContent = t; m.style.display = t ? 'block' : 'none';
+  clearTimeout(say.t); if (t && ms) say.t = setTimeout(() => say(''), ms);
+}
+
+async function openFile(f) {
+  if (!f) return;
+  say('Opening ' + f.name + '…');
+  let head;
+  try { head = new Uint8Array(await f.slice(0, 16).arrayBuffer()); } catch { say('That file could not be read.', 5000); return; }
+  const tag = String.fromCharCode(...head.subarray(0, 8));
+  if (!tag.startsWith('AT&TFORM') && !tag.startsWith('FORM')) { say('That doesn’t look like a DjVu file.', 5000); return; }
+
+  const myGen = ++gen;
+  curFile = f; fileBufP = null;
+  pm = {}; mark('open', true);
+  // free old
+  for (const b of prev) closeSrc(b);
+  for (const e of hi) e && freeHi(e);
+  if (R) { for (const t of texP) t && R.free(t); for (const e of hz) e && freeZ(e); for (const e of det) e && freeD(e); }
+  texP = []; upQ = []; hz = []; det = [];
+  prev = []; hi = []; failed = []; warm.length = 0; hiBytes = 0; prevDone = 0; inflight.clear(); turn = null; anim = null;
+  doc = null;
+
+  // each worker keeps its own decoded copy of the document: fit the count to the file size and the device
+  const docMem = (mobile ? 256 : 768) * 1e6;
+  const n = Math.max(1, Math.min(nCores, Math.floor(docMem / (f.size * 1.4))));
+  if (workers.length !== n || workers.some(W => W.job)) spawn(n);
+  // Each worker reads the file itself (no copies on this thread). The first one to report in also measures
+  // the pages; the rest join in as soon as they are ready.
+  const first = new Promise((res) => { workers[0].onOpen = res; });
+  workers.forEach((W, i) => {
+    W.opened = false; W.job = null; W.cache = [];
+    if (i) W.onOpen = null;
+    W.ready$.then(() => { if (myGen === gen) W.w.postMessage({ type: 'open', gen: myGen, file: f, sizes: i === 0 }); }, () => {});
+  });
+  const r0 = await Promise.race([first, workers[0].ready$.then(() => new Promise(() => {}), (e) => ({ type: 'fatal', msg: e.message }))]);
+  if (myGen !== gen) return;
+  if (r0.type === 'fatal') { say('The page decoder could not start in this browser: ' + r0.msg); return; }
+  if (r0.type === 'openfail' || !r0.n) {
+    const why = String(r0.msg || 'no pages found');
+    say(/indirect|resolver/i.test(why)
+      ? 'This is an indirect (multi-file) DjVu book: its pages are separate files. Bundle it into one file first (for example with djvmcvt -b), then open that.'
+      : 'This file couldn’t be opened: ' + why, 12000);
+    return;
+  }
+  const sizes = [];
+  const ratios = [];
+  for (let i = 0; i < r0.n; i++) {
+    const w = r0.sizes[i * 2], h = r0.sizes[i * 2 + 1];
+    sizes.push(w && h ? [w, h] : null);
+    if (w && h) ratios.push(w / h);
+  }
+  ratios.sort((a, b) => a - b);
+  const aspect = ratios.length ? ratios[ratios.length >> 1] : 0.7;
+  const key = f.name + ':' + f.size;
+  doc = { n: r0.n, sizes, aspect, name: f.name, key };
+  mark('doc');
+  PREV_H = doc.n > 1500 ? 140 : doc.n > 600 ? 200 : 280;
+
+  $('empty').style.display = 'none';
+  $('name').textContent = f.name.replace(/\.djvu?$/i, '');
+  $('name').title = f.name;
+  document.title = f.name.replace(/\.djvu?$/i, '') + ' · DjVu reader';
+  $('scrub').max = doc.n; $('scrub').disabled = false; $('pageIn').disabled = false;
+  $('total').textContent = '/ ' + doc.n;
+  say('');
+  rebuild(store.get('pos:' + key, 0));
+  showStatus();
+  pump();
+}
+
+// ---------- spreads ----------
+function rebuild(keepPage) {
+  if (!mode) mode = innerWidth > innerHeight * 1.1 && innerWidth > 700 ? 'spread' : 'single';
+  $('singleBtn').setAttribute('aria-pressed', mode === 'single');
+  $('spreadBtn').setAttribute('aria-pressed', mode === 'spread');
+  $('coverBtn').setAttribute('aria-pressed', cover);
+  $('coverBtn').disabled = mode !== 'spread';
+  spreads = [];
+  if (!doc) { layout(); return; }
+  const n = doc.n;
+  if (mode === 'single') for (let i = 0; i < n; i++) spreads.push({ left: null, right: i });
+  else {
+    let i = 0;
+    if (cover) { spreads.push({ left: null, right: 0 }); i = 1; }
+    for (; i < n; i += 2) spreads.push({ left: i, right: i + 1 < n ? i + 1 : null });
+  }
+  cur = spreadOf(keepPage || 0);
+  turn = null; anim = null;
+  Z = 1; T = { x: 0, y: 0 }; zNeed = 1; zoomAnim = null; $('zoomBtn').style.display = 'none';
+  layout();
+  syncUI();
+}
+function spreadOf(p) {
+  for (let i = 0; i < spreads.length; i++) { const s = spreads[i]; if (s.left === p || s.right === p) return i; }
+  return 0;
+}
+function visible() {
+  const ids = [];
+  const add = (s) => { if (!s) return; if (s.left != null) ids.push(s.left); if (s.right != null) ids.push(s.right); };
+  add(spreads[cur]);
+  if (turn) { add(spreads[turn.from]); add(spreads[turn.to]); }
+  return ids;
+}
+function firstPage() { const s = spreads[cur]; return s ? (s.left ?? s.right) : 0; }
+function syncUI() {
+  if (!doc) return;
+  const s = spreads[cur];
+  const a = s.left ?? s.right, b = s.right ?? s.left;
+  $('scrub').value = a + 1;
+  if (document.activeElement !== $('pageIn')) $('pageIn').value = a === b ? a + 1 : `${a + 1}–${b + 1}`;
+  $('prevBtn').disabled = cur <= 0;
+  $('nextBtn').disabled = cur >= spreads.length - 1;
+  if (R) trimZoom();
+  store.set('pos:' + doc.key, a);
+}
+
+// ---------- layout ----------
+function layout() {
+  const r = stage.getBoundingClientRect();
+  cssW = r.width; cssH = r.height;
+  dpr = Math.min(window.devicePixelRatio || 1, 3);
+  cv.width = Math.round(cssW * dpr); cv.height = Math.round(cssH * dpr);
+  const pad = cssW < 600 ? 10 : 28;
+  const a = doc ? doc.aspect : 0.7;
+  const k = mode === 'spread' ? 2 : 1;
+  ph = Math.max(50, Math.min(cssH - pad * 2, (cssW - pad * 2) / (a * k)));
+  pw = ph * a;
+  top = (cssH - ph) / 2;
+  spineX = mode === 'spread' ? cssW / 2 : cssW / 2 - pw / 2;
+  T = Z > 1.0001 ? clampView(Z, T) : { x: 0, y: 0 };
+  if (R) { dirty(); pump(); return; }
+  shCv.width = Math.max(1, Math.ceil(cv.width * SH)); shCv.height = Math.max(1, Math.ceil(cv.height * SH));
+  SPM = 48;
+  sprite = document.createElement('canvas');
+  sprite.width = Math.ceil((pw + SPM * 2) * dpr); sprite.height = Math.ceil((ph + SPM * 2) * dpr);
+  const sx = sprite.getContext('2d');
+  sx.shadowColor = 'rgba(0,0,0,.38)'; sx.shadowBlur = 28 * dpr; sx.shadowOffsetY = 10 * dpr;
+  sx.fillStyle = PAPER; sx.fillRect(SPM * dpr, SPM * dpr, pw * dpr, ph * dpr);
+  dirty();
+  pump();
+}
+new ResizeObserver(() => layout()).observe(stage);
+
+// ---------- drawing ----------
+let raf = 0;
+function dirty() { if (!raf) raf = requestAnimationFrame(frame); }
+
+function img(i) {
+  if (i == null) return null;
+  const e = hi[i];
+  return (e && e.bmp) || prev[i] || null;
+}
+
+function drawPage(i, x0, mirror, gutter) {
+  const W = pw, H = ph;
+  ctx.fillStyle = PAPER; ctx.fillRect(x0, 0, W, H);
+  const im = img(i);
+  if (im) {
+    const s = Math.min(W / im.width, H / im.height), iw = im.width * s, ih = im.height * s;
+    const ox = x0 + (W - iw) / 2, oy = (H - ih) / 2;
+    if (mirror) { ctx.save(); ctx.translate(2 * x0 + W, 0); ctx.scale(-1, 1); ctx.drawImage(im, ox, oy, iw, ih); ctx.restore(); }
+    else ctx.drawImage(im, ox, oy, iw, ih);
+  } else {
+    ctx.save();
+    ctx.fillStyle = '#b9ae9e'; ctx.font = `600 ${Math.max(14, W * .08)}px Literata, Georgia, serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const t = failed[i] ? 'Page ' + (i + 1) + ' could not be decoded' : String(i + 1);
+    if (mirror) { ctx.translate(2 * x0 + W, 0); ctx.scale(-1, 1); }
+    if (failed[i]) ctx.font = `${Math.max(12, W * .04)}px "Source Sans 3", sans-serif`;
+    ctx.fillText(t, x0 + W / 2, H / 2);
+    ctx.restore();
+  }
+  if (gutter) {
+    const g = W * (mode === 'spread' ? 0.09 : 0.04);
+    const gx = gutter === 'left' ? x0 : x0 + W;
+    const gr = ctx.createLinearGradient(gx, 0, gutter === 'left' ? gx + g : gx - g, 0);
+    gr.addColorStop(0, 'rgba(60,40,20,.22)'); gr.addColorStop(.35, 'rgba(60,40,20,.07)'); gr.addColorStop(1, 'rgba(60,40,20,0)');
+    ctx.fillStyle = gr;
+    ctx.fillRect(gutter === 'left' ? x0 : x0 + W - g, 0, g, H);
+  }
+}
+
+function bookShadow(x0) {
+  if (sprite) ctx.drawImage(sprite, x0 - SPM, -SPM, pw + SPM * 2, ph + SPM * 2);
+}
+// Soft shadow of a moving polygon, blurred at quarter resolution then scaled up: far cheaper than shadowBlur at full size.
+function softShadow(poly, blur, ox, oy, alpha) {
+  const s = dpr * SH * Z, OFF = 20000;
+  shx.setTransform(1, 0, 0, 1, 0, 0);
+  shx.clearRect(0, 0, shCv.width, shCv.height);
+  shx.setTransform(s, 0, 0, s, (spineX * Z + T.x) * dpr * SH + OFF, (top * Z + T.y) * dpr * SH);
+  shx.shadowColor = `rgba(0,0,0,${alpha})`; shx.shadowBlur = Math.max(1, blur * s);
+  shx.shadowOffsetX = -OFF + ox * s; shx.shadowOffsetY = oy * s;
+  shx.fillStyle = '#000';
+  shx.beginPath(); poly.forEach((p, i) => i ? shx.lineTo(p.x, p.y) : shx.moveTo(p.x, p.y)); shx.closePath(); shx.fill();
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.imageSmoothingQuality = 'low';
+  ctx.drawImage(shCv, 0, 0, shCv.width, shCv.height, 0, 0, shCv.width / SH, shCv.height / SH);
+  ctx.restore();
+}
+function edges(side, count) {
+  // thin stacked edges for remaining pages
+  const e = Math.min(6, Math.max(0, count) * 0.06);
+  if (e < 0.5) return;
+  ctx.fillStyle = '#ddd4c4';
+  if (side === 'right') ctx.fillRect(pw, e * .6, e, ph - e * .6);
+  else ctx.fillRect(-pw - e, e * .6, e, ph - e * .6);
+  ctx.fillStyle = 'rgba(120,100,80,.25)';
+  for (let k = 1; k < e; k += 2) {
+    if (side === 'right') ctx.fillRect(pw + k, e * .6, .6, ph - e * .6);
+    else ctx.fillRect(-pw - k - .6, e * .6, .6, ph - e * .6);
+  }
+}
+
+function drawStatic(si) {
+  const s = spreads[si]; if (!s) return;
+  const remain = doc.n - 1 - (s.right ?? s.left);
+  const before = s.left ?? s.right;
+  if (s.left != null) { edges('left', before); bookShadow(-pw); }
+  if (s.right != null) { edges('right', remain); bookShadow(0); }
+  if (s.left != null) drawPage(s.left, -pw, false, 'right');
+  if (s.right != null) drawPage(s.right, 0, false, mode === 'spread' ? 'left' : null);
+  if (mode === 'single' && s.right != null) { // soft binding edge
+    const gr = ctx.createLinearGradient(0, 0, pw * .03, 0);
+    gr.addColorStop(0, 'rgba(0,0,0,.12)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = gr; ctx.fillRect(0, 0, pw * .03, ph);
+  }
+}
+
+function path(poly) { ctx.beginPath(); poly.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.closePath(); }
+function clipHalf(poly, M, n, positive) {
+  const side = (q) => (q.x - M.x) * n.x + (q.y - M.y) * n.y;
+  const out = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    const sa = side(a), sb = side(b);
+    const ia = positive ? sa > 0 : sa <= 0, ib = positive ? sb > 0 : sb <= 0;
+    if (ia) out.push(a);
+    if (ia !== ib) { const t = sa / (sa - sb); out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }); }
+  }
+  return out;
+}
+function constrain(P, cy) {
+  const W = pw, H = ph, p = { x: P.x, y: P.y };
+  const A = { x: 0, y: cy }, B = { x: 0, y: H - cy }, D = Math.hypot(W, H);
+  let dx = p.x - A.x, dy = p.y - A.y, d = Math.hypot(dx, dy);
+  if (d > W) { p.x = A.x + dx * W / d; p.y = A.y + dy * W / d; }
+  dx = p.x - B.x; dy = p.y - B.y; d = Math.hypot(dx, dy);
+  if (d > D) { p.x = B.x + dx * D / d; p.y = B.y + dy * D / d; }
+  return p;
+}
+
+function drawTurn(T) {
+  const W = pw, H = ph;
+  const F = spreads[T.from], To = spreads[T.to];
+  const C = { x: W, y: T.cy };
+  const P = constrain(T.P, T.cy);
+  const dx = C.x - P.x, dy = C.y - P.y, L = Math.hypot(dx, dy);
+  if (L < 0.5) { drawStatic(T.from); return; }
+  const n = { x: dx / L, y: dy / L }, M = { x: (C.x + P.x) / 2, y: (C.y + P.y) / 2 };
+  const rect = [{ x: 0, y: 0 }, { x: W, y: 0 }, { x: W, y: H }, { x: 0, y: H }];
+  const flat = clipHalf(rect, M, n, false), fold = clipHalf(rect, M, n, true);
+  const k = Math.min(1, L / (W * 0.35));
+  const prog = Math.max(0, Math.min(1, (W - P.x) / (2 * W)));
+
+  // static left page and the page underneath
+  if (F.left != null) { edges('left', F.left); bookShadow(-W); drawPage(F.left, -W, false, 'right'); }
+  if (To.right != null) { edges('right', doc.n - 1 - To.right); bookShadow(0); drawPage(To.right, 0, false, mode === 'spread' ? 'left' : null); }
+
+  // shadow on the revealed page, next to the fold
+  if (To.right != null && fold.length > 2) {
+    ctx.save(); path(fold); ctx.clip();
+    const s = Math.min(L * 0.6, W * 0.3) + 1;
+    const g = ctx.createLinearGradient(M.x, M.y, M.x + n.x * s, M.y + n.y * s);
+    g.addColorStop(0, `rgba(30,20,10,${0.45 * k})`); g.addColorStop(1, 'rgba(30,20,10,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  // the flat part of the turning page
+  if (flat.length > 2) {
+    ctx.save();
+    if (To.right == null) { ctx.restore(); softShadow(flat, 24, 0, 8, .35); ctx.save(); }
+    path(flat); ctx.clip();
+    drawPage(F.right, 0, false, mode === 'spread' ? 'left' : null);
+    // light darkening of the flat page as the flap covers it
+    const s = Math.min(L * 0.5, W * 0.25) + 1;
+    const g = ctx.createLinearGradient(M.x, M.y, M.x - n.x * s, M.y - n.y * s);
+    g.addColorStop(0, `rgba(0,0,0,${0.12 * k})`); g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  // the folded flap: back side of the turning sheet
+  if (fold.length > 2) {
+    const a = 1 - 2 * n.x * n.x, b = -2 * n.x * n.y, d = 1 - 2 * n.y * n.y;
+    const mn = 2 * (M.x * n.x + M.y * n.y);
+    const refl = (q) => ({ x: a * q.x + b * q.y + mn * n.x, y: b * q.x + d * q.y + mn * n.y });
+    const Fr = fold.map(refl);
+    let alpha = 1;
+    if (mode === 'single') alpha = prog > 0.55 ? Math.max(0, 1 - (prog - 0.55) / 0.45) : 1;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    softShadow(Fr, 22 * k + 4, -n.x * 6 * k, -n.y * 6 * k + 3, 0.4 * k * alpha);
+    ctx.save();
+    path(Fr); ctx.clip();
+    ctx.transform(a, b, b, d, mn * n.x, mn * n.y);
+    if (mode === 'single') {
+      ctx.fillStyle = '#f7f3ec'; ctx.fillRect(0, 0, W, H);
+      ctx.globalAlpha = alpha * 0.09;
+      drawPage(F.right, 0, false, null);
+      ctx.globalAlpha = alpha;
+    } else if (To.left != null) {
+      drawPage(To.left, 0, true, 'left');
+    } else { ctx.fillStyle = PAPER; ctx.fillRect(0, 0, W, H); }
+    ctx.restore();
+    // curl shading on the flap
+    ctx.save(); path(Fr); ctx.clip();
+    const s = Math.min(L * 0.5, W * 0.45) + 1;
+    const g = ctx.createLinearGradient(M.x, M.y, M.x - n.x * s, M.y - n.y * s);
+    g.addColorStop(0, `rgba(0,0,0,${0.22 * k})`);
+    g.addColorStop(0.18, `rgba(0,0,0,${0.06 * k})`);
+    g.addColorStop(0.55, `rgba(255,255,255,${0.10 * k})`);
+    g.addColorStop(1, `rgba(0,0,0,${0.10 * k})`);
+    ctx.fillStyle = g; ctx.fillRect(-W, -H, W * 3, H * 3);
+    ctx.restore();
+    ctx.restore();
+  }
+}
+
+// ---------- GPU drawing ----------
+const edgeW = (count) => { const e = Math.min(6, Math.max(0, count) * 0.06); return e < 0.5 ? 0 : e; };
+const gut = () => mode === 'spread' ? { gutter: 'left' } : { gutter: 'left', gutW: pw * 0.035 };
+function glStatic(si) {
+  const s = spreads[si]; if (!s) return;
+  if (s.left != null) {
+    R.shadow(-pw, pw, ph, { e: edgeW(s.left), edgeSide: -1 });
+    R.page(getTex(s.left), -pw, pw, ph, { gutter: 'right', detail: detFor(s.left) });
+  }
+  if (s.right != null) {
+    R.shadow(0, pw, ph, { e: edgeW(doc.n - 1 - s.right), edgeSide: 1 });
+    R.page(getTex(s.right), 0, pw, ph, { ...gut(), detail: detFor(s.right) });
+  }
+}
+function glTurn(T) {
+  const W = pw, H = ph, F = spreads[T.from], To = spreads[T.to];
+  const C = { x: W, y: T.cy }, P = constrain(T.P, T.cy);
+  const dx = C.x - P.x, dy = C.y - P.y, L = Math.hypot(dx, dy);
+  if (L < 0.5) { glStatic(T.from); return; }
+  const n = { x: dx / L, y: dy / L }, M = { x: (C.x + P.x) / 2, y: (C.y + P.y) / 2 };
+  const fold = [n.x, n.y, M.x * n.x + M.y * n.y];
+  const k = Math.min(1, L / (W * 0.35));
+  const prog = Math.max(0, Math.min(1, (W - P.x) / (2 * W)));
+  const single = mode === 'single';
+  if (F.left != null) {
+    R.shadow(-W, W, H, { e: edgeW(F.left), edgeSide: -1 });
+    R.page(getTex(F.left), -W, W, H, { gutter: 'right' });
+  }
+  if (To.right != null) {
+    R.shadow(0, W, H, { e: edgeW(doc.n - 1 - To.right), edgeSide: 1 });
+    R.page(getTex(To.right), 0, W, H, { ...gut(), mode: 2, fold, k, s: Math.min(L * 0.6, W * 0.3) + 1 });
+  } else {
+    R.shadow(0, W, H, { fold, oy: 8, blur: 24, a: 0.35 });
+  }
+  R.page(getTex(F.right), 0, W, H, { ...gut(), mode: 1, fold, k, s: Math.min(L * 0.5, W * 0.25) + 1 });
+  const rect = [{ x: 0, y: 0 }, { x: W, y: 0 }, { x: W, y: H }, { x: 0, y: H }];
+  const fp = clipHalf(rect, M, n, true);
+  if (fp.length < 3) return;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const q of fp) {
+    const sd = (q.x - M.x) * n.x + (q.y - M.y) * n.y;
+    const rx = q.x - 2 * sd * n.x, ry = q.y - 2 * sd * n.y;
+    x0 = Math.min(x0, rx); y0 = Math.min(y0, ry); x1 = Math.max(x1, rx); y1 = Math.max(y1, ry);
+  }
+  const blur = 22 * k + 4, m = blur * 1.6 + 12;
+  R.flap({
+    box: [x0 - m, y0 - m, x1 - x0 + 2 * m, y1 - y0 + 2 * m], fold, W, H,
+    back: single ? null : getTex(To.left), front: single ? getTex(F.right) : null, single,
+    alpha: single && prog > 0.55 ? Math.max(0, 1 - (prog - 0.55) / 0.45) : 1,
+    k, s2: Math.min(L * 0.5, W * 0.45) + 1, gutW: W * 0.09,
+    shOff: [-n.x * 6 * k, -n.y * 6 * k + 3], blur, shA: 0.4 * k
+  });
+}
+cv.addEventListener('webglcontextlost', (e) => { e.preventDefault(); glLost = true; });
+cv.addEventListener('webglcontextrestored', () => {
+  try { R.rebuild(); } catch { return; }
+  texP = []; upQ = []; hz = []; det = [];
+  for (let p = 0; p < hi.length; p++) if (hi[p]) { if (hi[p].bmp) hi[p].bmp.close(); hiBytes -= hi[p].bytes; hi[p] = null; }
+  prev.forEach((b, p) => b && upQ.push({ kind: 'p', p, e: b }));
+  glLost = false; pump(); dirty();
+});
+
+function frame(now) {
+  raf = 0;
+  if (anim) stepAnim(now);
+  if (zoomAnim) stepZoom(now);
+  if (R) {
+    if (glLost) return;
+    if (turn || anim) uploads();
+    R.begin(spineX, top, dpr, Z, T);
+    if (doc) { if (turn) glTurn(turn); else glStatic(cur); }
+    if (doc && !pm.sharp) {   // timing marks for "first page on screen" and "first page sharp"
+      const v = visible();
+      if (v.every(p => getTex(p))) mark('first-paint');
+      if (v.every(p => (hi[p] && hi[p].tex) || (hz[p] && hz[p].tex))) mark('detail');
+      if (v.every(p => (hi[p] && hi[p].tex && !hi[p].partial) || (hz[p] && hz[p].tex))) mark('sharp');
+    }
+    if (anim || zoomAnim) dirty();
+    return;
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!doc) return;
+  ctx.setTransform(dpr * Z, 0, 0, dpr * Z, (spineX * Z + T.x) * dpr, (top * Z + T.y) * dpr);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = turn || anim ? 'low' : 'high';   // bitmaps are ~1:1 with the screen, so 'low' looks the same and is much cheaper
+  if (!turn && !anim && warm.length && spreads[cur]) {
+    // draw fresh bitmaps once, tiny and hidden under a page, so their GPU upload happens now rather than mid-turn
+    for (let i = 0; i < 3 && warm.length; i++) { const b = warm.pop(); try { ctx.drawImage(b, pw / 2, ph / 2, 2, 2); } catch {} }
+    if (warm.length) setTimeout(dirty, 30);
+  }
+  if (turn) drawTurn(turn); else drawStatic(cur);
+  if (anim || zoomAnim) dirty();
+}
+
+// ---------- turning ----------
+let turn = null;   // {from,to,cy,P,peek}
+let anim = null;   // {x0,y0,x1,y1,t0,dur,lift,end}
+let lastReq = 0;
+const ease = (s) => s < .5 ? 4 * s * s * s : 1 - Math.pow(-2 * s + 2, 3) / 2;
+const easeOut = (s) => 1 - Math.pow(1 - s, 3);
+
+function stepAnim(now) {
+  const A = anim;
+  const s = Math.min(1, (now - A.t0) / A.dur);
+  const e = A.auto ? ease(s) : easeOut(s);
+  turn.P = { x: A.x0 + (A.x1 - A.x0) * e, y: A.y0 + (A.y1 - A.y0) * e - Math.sin(Math.PI * e) * A.lift };
+  if (s >= 1) endAnim();
+}
+function endAnim() {
+  const A = anim; anim = null;
+  if (!turn) return;
+  if (A.end === 'to') cur = turn.to; else if (A.end === 'from') cur = turn.from;
+  turn = null;
+  syncUI(); pump(); dirty(); scheduleUploads();
+}
+function finishNow() { if (anim) { anim.t0 = -1e9; stepAnim(performance.now()); } else if (turn) { turn = null; dirty(); } }
+
+function animateTo(xTarget, end, opts = {}) {
+  const P = constrain(turn.P, turn.cy);
+  const dist = Math.abs(xTarget - P.x);
+  anim = {
+    x0: P.x, y0: P.y, x1: xTarget, y1: turn.cy,
+    t0: performance.now(), auto: !!opts.auto,
+    dur: opts.dur || Math.max(140, 380 * dist / (2 * pw)),
+    lift: opts.lift || 0, end
+  };
+  dirty();
+}
+
+function go(dir) {
+  if (!doc) return;
+  const now = performance.now();
+  const rapid = now - lastReq < 380; lastReq = now;
+  finishNow();
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (dir > 0) {
+    if (cur >= spreads.length - 1) return;
+    if (reduce) { cur++; syncUI(); pump(); dirty(); return; }
+    turn = { from: cur, to: cur + 1, cy: ph, P: { x: pw, y: ph } };
+    animateTo(-pw, 'to', { auto: true, dur: rapid ? 260 : 560, lift: ph * (rapid ? .1 : .16) });
+  } else {
+    if (cur <= 0) return;
+    if (reduce) { cur--; syncUI(); pump(); dirty(); return; }
+    turn = { from: cur - 1, to: cur, cy: ph, P: { x: -pw, y: ph } };
+    animateTo(pw, 'from', { auto: true, dur: rapid ? 260 : 560, lift: ph * (rapid ? .1 : .16) });
+  }
+  pump();
+}
+function jump(si) {
+  if (!doc) return;
+  finishNow();
+  cur = Math.max(0, Math.min(spreads.length - 1, si));
+  syncUI(); pump(); dirty();
+}
+
+// ---------- zoom (a view transform: screen = (stage point) * Z + T) ----------
+let Z = 1, T = { x: 0, y: 0 }, zNeed = 1, zoomAnim = null, zoomBusy = false, settleT = 0;
+const ZMAX = 6;
+function screenPt(e) { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+function clampView(z, t) {
+  const out = { x: t.x, y: t.y };
+  const axis = (lo, hi, view, k) => {
+    lo *= z; hi *= z;
+    out[k] = hi - lo <= view ? (view - lo - hi) / 2 : Math.min(-lo, Math.max(view - hi, out[k]));
+  };
+  axis(spineX - (mode === 'spread' ? pw : 0), spineX + pw, cssW, 'x');
+  axis(top, top + ph, cssH, 'y');
+  return out;
+}
+function viewChanged() {
+  const zb = $('zoomBtn');
+  if (Z > 1.01) { zb.style.display = 'inline-flex'; zb.textContent = Math.round(Z * 100) + '%'; } else zb.style.display = 'none';
+  zoomBusy = true;
+  clearTimeout(settleT);
+  // once the gesture rests, render the visible pages sharp enough for this zoom (never during it)
+  settleT = setTimeout(() => { zoomBusy = false; zNeed = Z; pump(); dirty(); scheduleUploads(); }, 220);
+  dirty();
+}
+function zoomAt(s, z1, animate) {
+  z1 = Math.max(1, Math.min(ZMAX, z1));
+  const w = { x: (s.x - T.x) / Z, y: (s.y - T.y) / Z };
+  const t1 = z1 <= 1.0001 ? { x: 0, y: 0 } : clampView(z1, { x: s.x - w.x * z1, y: s.y - w.y * z1 });
+  if (animate && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    zoomAnim = { z0: Z, t0: { ...T }, z1, t1, s0: performance.now(), dur: 200 };
+    dirty();
+  } else { zoomAnim = null; Z = z1; T = t1; viewChanged(); }
+}
+function stepZoom(now) {
+  const A = zoomAnim, s = Math.min(1, (now - A.s0) / A.dur), e = 1 - Math.pow(1 - s, 3);
+  Z = A.z0 + (A.z1 - A.z0) * e;
+  T = { x: A.t0.x + (A.t1.x - A.t0.x) * e, y: A.t0.y + (A.t1.y - A.t0.y) * e };
+  if (s >= 1) { zoomAnim = null; Z = A.z1; T = A.t1; }
+  viewChanged();
+}
+function resetZoom(animate) { zoomAt({ x: cssW / 2, y: cssH / 2 }, 1, animate); }
+const zoomed = () => Z > 1.01;
+
+// ---------- pointer ----------
+let drag = null;   // {id,x0,y0,dir,started,off,cy,hist} or {pan:true,...}
+let pinch = null, swallow = false, lastTap = null, tapT = 0;
+const pts = new Map();   // active touch points (screen coords)
+function local(e) {
+  const s = screenPt(e);
+  return { x: (s.x - T.x) / Z - spineX, y: (s.y - T.y) / Z - top };
+}
+
+function wantDir(p) {
+  if (mode === 'spread') return p.x >= 0 ? 1 : -1;
+  return p.x < pw * 0.33 ? -1 : 1;
+}
+
+// single tap/click turns the page; two quick ones zoom to 200% there, or back to 100%
+function tap(e) {
+  const s = screenPt(e), now = performance.now();
+  if (lastTap && now - lastTap.t < 300 && Math.hypot(s.x - lastTap.x, s.y - lastTap.y) < 40) {
+    clearTimeout(tapT); lastTap = null;
+    if (zoomed()) resetZoom(true); else zoomAt(s, 2, true);
+    return;
+  }
+  lastTap = { t: now, x: s.x, y: s.y };
+  clearTimeout(tapT);
+  // fullscreen on a touch screen: a tap in the middle third shows or hides the bars
+  if (isFs() && e.pointerType !== 'mouse' && s.x > cssW / 3 && s.x < cssW * 2 / 3) {
+    tapT = setTimeout(() => document.body.classList.contains('bars') ? hideBars() : showBars(5000), 260);
+    return;
+  }
+  if (isFs() && document.body.classList.contains('bars') && e.pointerType !== 'mouse') hideBars();
+  // the outer edge of a page, or outside the book: turn at once (no wait for a double tap)
+  if (!zoomed()) {
+    const p = local(e);
+    const outside = p.y < 0 || p.y > ph || (mode === 'spread' ? Math.abs(p.x) > pw : p.x < 0 || p.x > pw);
+    const edge = mode === 'spread' ? Math.abs(p.x) > pw * 0.8 : p.x > pw * 0.8 || p.x < pw * 0.2;
+    if (outside || edge) { clearTimeout(tapT); lastTap = null; go(wantDir(p)); return; }
+  }
+  if (zoomed()) return;                 // while zoomed a single tap does nothing (dragging pans)
+  const dir = wantDir(local(e));
+  tapT = setTimeout(() => go(dir), 260);
+}
+
+function beginPinch() {
+  const [a, b] = [...pts.values()];
+  finishNow(); turn = null; anim = null; drag = null; clearTimeout(tapT); lastTap = null;
+  pinch = { z0: Z, t0: { ...T }, d0: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), m0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } };
+  dirty();
+}
+function movePinch() {
+  const [a, b] = [...pts.values()];
+  const d = Math.hypot(a.x - b.x, a.y - b.y), m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  const z1 = Math.max(1, Math.min(ZMAX, pinch.z0 * d / pinch.d0));
+  const w = { x: (pinch.m0.x - pinch.t0.x) / pinch.z0, y: (pinch.m0.y - pinch.t0.y) / pinch.z0 };
+  Z = z1;
+  T = z1 <= 1.0001 ? { x: 0, y: 0 } : clampView(z1, { x: m.x - w.x * z1, y: m.y - w.y * z1 });
+  viewChanged();
+}
+
+stage.addEventListener('pointerdown', (e) => {
+  if (!doc || e.button > 0) return;
+  try { stage.setPointerCapture(e.pointerId); } catch {}
+  if (e.pointerType === 'touch') {
+    pts.set(e.pointerId, screenPt(e));
+    if (pts.size === 2) { beginPinch(); return; }
+    if (pts.size > 2 || pinch) return;
+  }
+  zoomAnim = null;
+  const p = local(e);
+  if (zoomed()) { drag = { id: e.pointerId, pan: true, s0: screenPt(e), t0: { ...T }, moved: false }; return; }
+  if (turn && turn.peek && !anim) {
+    drag = { id: e.pointerId, x0: p.x, y0: p.y, dir: turn.peekDir, started: true, fromPeek: true, cy: turn.cy, off: { x: turn.P.x - p.x, y: turn.P.y - p.y }, hist: [] };
+    turn.peek = false; return;
+  }
+  drag = { id: e.pointerId, x0: p.x, y0: p.y, dir: wantDir(p), started: false, hist: [] };
+});
+
+stage.addEventListener('pointermove', (e) => {
+  if (!doc) return;
+  if (e.pointerType === 'touch' && pts.has(e.pointerId)) {
+    pts.set(e.pointerId, screenPt(e));
+    if (pinch) { if (pts.size >= 2) movePinch(); return; }
+  }
+  if (swallow) return;
+  if (drag && drag.pan && e.pointerId === drag.id) {
+    const s = screenPt(e);
+    if (!drag.moved && Math.hypot(s.x - drag.s0.x, s.y - drag.s0.y) < 5) return;
+    drag.moved = true;
+    T = clampView(Z, { x: drag.t0.x + s.x - drag.s0.x, y: drag.t0.y + s.y - drag.s0.y });
+    viewChanged();
+    return;
+  }
+  const p = local(e);
+  if (drag && e.pointerId === drag.id) {
+    drag.hist.push({ x: p.x, t: performance.now() }); if (drag.hist.length > 6) drag.hist.shift();
+    if (!drag.started) {
+      if (Math.hypot(p.x - drag.x0, p.y - drag.y0) < 6) return;
+      // swipe direction decides in single mode
+      let dir = drag.dir;
+      if (mode === 'single') dir = p.x < drag.x0 ? 1 : -1;
+      finishNow(); clearTimeout(tapT); lastTap = null;
+      if (dir > 0 ? cur >= spreads.length - 1 : cur <= 0) { drag = null; return; }
+      const cy = drag.y0 < ph / 2 ? 0 : ph;
+      if (dir > 0) turn = { from: cur, to: cur + 1, cy, P: { x: pw, y: cy } };
+      else turn = { from: cur - 1, to: cur, cy, P: { x: -pw, y: cy } };
+      const corner = dir > 0 ? { x: pw, y: cy } : { x: -pw, y: cy };
+      drag.off = { x: corner.x - drag.x0, y: corner.y - drag.y0 };
+      if (mode === 'single' && dir < 0) drag.off = null; // previous page slides in from the left
+      drag.dir = dir; drag.cy = cy; drag.started = true;
+      pump();
+    }
+    if (!turn) return;
+    if (drag.off) turn.P = { x: p.x + drag.off.x, y: p.y + drag.off.y };
+    else turn.P = { x: -pw + (p.x - drag.x0) * 2, y: drag.cy + (p.y - drag.y0) * .5 };
+    turn.P = constrain(turn.P, turn.cy);
+    dirty();
+    return;
+  }
+  // hover peel on desktop
+  if (e.pointerType !== 'mouse' || anim || zoomed() || e.buttons) return;
+  const zone = Math.min(110, pw * .28);
+  let hit = null;
+  for (const cy of [0, ph]) {
+    if (cur < spreads.length - 1 && Math.hypot(p.x - pw, p.y - cy) < zone) hit = { dir: 1, cy };
+    if (mode === 'spread' && cur > 0 && Math.hypot(p.x + pw, p.y - cy) < zone) hit = { dir: -1, cy };
+  }
+  if (hit) {
+    if (!turn || !turn.peek || turn.peekDir !== hit.dir || turn.cy !== hit.cy) {
+      turn = hit.dir > 0 ? { from: cur, to: cur + 1 } : { from: cur - 1, to: cur };
+      Object.assign(turn, { cy: hit.cy, peek: true, peekDir: hit.dir });
+      pump();
+    }
+    const C = { x: hit.dir > 0 ? pw : -pw, y: hit.cy };
+    const v = { x: p.x - C.x, y: p.y - C.y }, d = Math.hypot(v.x, v.y) || 1;
+    const amt = Math.min(d, zone);
+    turn.P = constrain({ x: C.x + v.x / d * amt * 0.9 + (hit.dir > 0 ? -12 : 12), y: C.y + v.y / d * amt * 0.9 + (hit.cy ? -8 : 8) }, hit.cy);
+    dirty();
+  } else if (turn && turn.peek) {
+    animateTo(turn.peekDir > 0 ? pw : -pw, turn.peekDir > 0 ? 'from' : 'to', { dur: 160 });
+  }
+});
+
+stage.addEventListener('pointerleave', (e) => {
+  if (e.pointerType === 'mouse' && turn && turn.peek && !anim) animateTo(turn.peekDir > 0 ? pw : -pw, turn.peekDir > 0 ? 'from' : 'to', { dur: 160 });
+});
+
+function release(e) {
+  if (e.pointerType === 'touch') {
+    pts.delete(e.pointerId);
+    if (pinch) { if (pts.size < 2) { pinch = null; swallow = true; drag = null; } if (!pts.size) swallow = false; return; }
+    if (swallow) { if (!pts.size) swallow = false; return; }
+  }
+  if (!drag || e.pointerId !== drag.id) return;
+  const d = drag; drag = null;
+  if (d.pan) { if (!d.moved && e.type === 'pointerup') tap(e); return; }
+  if (!d.started) { if (e.type === 'pointerup') tap(e); return; }
+  if (!turn) return;
+  if (d.fromPeek) { const p = local(e); if (Math.hypot(p.x - d.x0, p.y - d.y0) < 6) { turn.peek = false; animateTo(d.dir > 0 ? -pw : pw, d.dir > 0 ? 'to' : 'from', { auto: true, dur: 480, lift: ph * .08 }); return; } }
+  const h = d.hist, n = h.length;
+  const vx = n > 1 ? (h[n - 1].x - h[0].x) / Math.max(1, h[n - 1].t - h[0].t) : 0;
+  const prog = (pw - turn.P.x) / (2 * pw);
+  if (d.dir > 0) {
+    const done = vx < -0.35 || (vx < 0.35 && prog > 0.4);
+    animateTo(done ? -pw : pw, done ? 'to' : 'from');
+  } else {
+    const done = vx > 0.35 || (vx > -0.35 && prog < 0.6);
+    animateTo(done ? pw : -pw, done ? 'from' : 'to');
+  }
+}
+stage.addEventListener('pointerup', release);
+stage.addEventListener('pointercancel', release);
+
+// Wheel: a trackpad pinch arrives as ctrl+wheel (Chrome, Edge, Firefox). Zoomed, two-finger scrolling pans;
+// at 100% it turns pages.
+let wheelAcc = 0, wheelT = 0, gest = null;
+stage.addEventListener('wheel', (e) => {
+  if (!doc) return;
+  e.preventDefault();
+  const k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? cssH : 1;
+  if (e.ctrlKey) {
+    if (gest) return;
+    const dy = Math.max(-60, Math.min(60, e.deltaY * k));
+    zoomAt(screenPt(e), Z * Math.exp(-dy * 0.01));
+    return;
+  }
+  if (zoomed()) {
+    const dx = (e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX) * k, dy = e.shiftKey && !e.deltaX ? 0 : e.deltaY * k;
+    T = clampView(Z, { x: T.x - dx, y: T.y - dy });
+    viewChanged();
+    return;
+  }
+  const now = performance.now();
+  if (now - wheelT > 250) wheelAcc = 0;
+  wheelAcc += Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+  if (Math.abs(wheelAcc) > 70 && now - wheelT > 140) { go(wheelAcc > 0 ? 1 : -1); wheelAcc = 0; wheelT = now; }
+  else if (Math.abs(wheelAcc) <= 70) wheelT = wheelT || now;
+}, { passive: false });
+// Safari on a Mac reports trackpad pinches as gesture events instead
+stage.addEventListener('gesturestart', (e) => { e.preventDefault(); if (!doc || pts.size) return; gest = { z0: Z, s: screenPt(e) }; });
+stage.addEventListener('gesturechange', (e) => { e.preventDefault(); if (gest && !pts.size) zoomAt(gest.s, gest.z0 * e.scale); });
+stage.addEventListener('gestureend', (e) => { e.preventDefault(); gest = null; });
+$('zoomBtn').onclick = () => resetZoom(true);
+
+// ---------- keyboard ----------
+addEventListener('keydown', (e) => {
+  if (e.target === $('pageIn') || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key;
+  if (k === 'ArrowRight' || k === 'PageDown' || (k === ' ' && !e.shiftKey) || k === 'ArrowDown') { e.preventDefault(); go(1); }
+  else if (k === 'ArrowLeft' || k === 'PageUp' || (k === ' ' && e.shiftKey) || k === 'ArrowUp') { e.preventDefault(); go(-1); }
+  else if (k === 'Home') { e.preventDefault(); jump(0); }
+  else if (k === 'End') { e.preventDefault(); jump(spreads.length - 1); }
+  else if (k === 'd' || k === 'D') setMode(mode === 'spread' ? 'single' : 'spread');
+  else if (k === 'c' || k === 'C') setCover(!cover);
+  else if (k === 'f' || k === 'F') toggleFs();
+  else if (k === 'o' || k === 'O') $('file').click();
+  else if (k === '+' || k === '=') zoomAt({ x: cssW / 2, y: cssH / 2 }, Z * 1.25, true);
+  else if (k === '-' || k === '_') zoomAt({ x: cssW / 2, y: cssH / 2 }, Z / 1.25, true);
+  else if (k === '0') resetZoom(true);
+});
+
+// ---------- controls ----------
+function setMode(m) { const p = firstPage(); mode = m; store.set('mode', m); rebuild(p); }
+function setCover(c) { if (mode !== 'spread') return; const p = firstPage(); cover = c; store.set('cover', c); rebuild(p); }
+$('singleBtn').onclick = () => setMode('single');
+$('spreadBtn').onclick = () => setMode('spread');
+$('coverBtn').onclick = () => setCover(!cover);
+$('prevBtn').onclick = () => go(-1);
+$('nextBtn').onclick = () => go(1);
+$('openBtn').onclick = $('openBtn2').onclick = () => $('file').click();
+$('file').onchange = (e) => { openFile(e.target.files[0]); e.target.value = ''; };
+
+function toggleFs() {
+  try {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen().catch(() => say('Full screen isn’t available here.', 3000));
+  } catch { say('Full screen isn’t available here.', 3000); }
+}
+$('fsBtn').onclick = toggleFs;
+// Fullscreen bars: hidden below the screen; the mouse near the bottom edge, or a tap in the
+// middle of a touch screen, slides them up.
+const isFs = () => document.body.classList.contains('fs');
+let barsT = 0;
+function measureBars() {
+  const hh = $('top').offsetHeight, fh = $('bottom').offsetHeight;
+  document.body.style.setProperty('--hh', hh + 'px');
+  document.body.style.setProperty('--bh', (hh + fh) + 'px');
+}
+function showBars(autoHideMs) {
+  document.body.classList.add('bars'); clearTimeout(barsT);
+  barsT = autoHideMs ? setTimeout(hideBars, autoHideMs) : 0;
+}
+function hideBars() {
+  clearTimeout(barsT); barsT = 0;
+  if (document.activeElement && document.activeElement.closest && document.activeElement.closest('#pageIn')) return;
+  document.body.classList.remove('bars');
+  tip.style.display = 'none';
+}
+document.addEventListener('fullscreenchange', () => {
+  const on = !!document.fullscreenElement;
+  document.body.classList.toggle('fs', on);
+  document.body.classList.remove('bars');
+  if (on) { measureBars(); showBars(1800); }   // show briefly so it's clear where they went
+  layout();
+});
+addEventListener('pointermove', (e) => {
+  if (!isFs() || e.pointerType !== 'mouse') return;
+  const overBars = e.target.closest && e.target.closest('header,footer');
+  const bh = $('top').offsetHeight + $('bottom').offsetHeight;
+  if (overBars || e.clientY > innerHeight - 70) showBars();
+  else if (document.body.classList.contains('bars') && e.clientY < innerHeight - bh - 40 && !barsT) barsT = setTimeout(hideBars, 700);
+}, true);
+addEventListener('pointerdown', (e) => {   // keep touch-shown bars up while they're being used
+  if (isFs() && e.target.closest && e.target.closest('header,footer')) showBars(e.pointerType === 'mouse' ? 0 : 5000);
+}, true);
+addEventListener('resize', () => { if (isFs()) measureBars(); });
+
+// page number box
+$('pageIn').addEventListener('focus', (e) => e.target.select());
+$('pageIn').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    const v = parseInt(e.target.value, 10);
+    if (v >= 1 && doc && v <= doc.n) jump(spreadOf(v - 1));
+    e.target.blur(); syncUI();
+  } else if (e.key === 'Escape') { e.target.blur(); syncUI(); }
+});
+$('pageIn').addEventListener('blur', syncUI);
+
+// scrubber with preview tip
+const tip = $('tip'), tipCv = $('tipCv'), tctx = tipCv.getContext('2d');
+// previews of black-and-white pages are kept as one byte per pixel; make a drawable copy when needed
+const tmpCv = document.createElement('canvas');
+function drawable(src) {
+  if (!src || !src.gray) return src || null;
+  if (!src.cv) {
+    const c = document.createElement('canvas'); c.width = src.w; c.height = src.h;
+    const id = new ImageData(src.w, src.h), d = id.data, g = src.gray;
+    for (let i = 0, j = 0; i < g.length; i++, j += 4) { d[j] = d[j + 1] = d[j + 2] = g[i]; d[j + 3] = 255; }
+    c.getContext('2d').putImageData(id, 0, 0);
+    src.cv = c;
+  }
+  return src.cv;
+}
+function showTip() {
+  const s = $('scrub'), v = +s.value, r = s.getBoundingClientRect();
+  const f = (v - 1) / Math.max(1, doc.n - 1);
+  tip.style.left = (r.left + 8 + f * (r.width - 16)) + 'px';
+  tip.style.display = 'block';
+  $('tipTx').textContent = 'Page ' + v;
+  const im = drawable(prev[v - 1]);
+  const W = 90, H = Math.round(90 / (doc.aspect || .7));
+  tipCv.width = W * dpr; tipCv.height = H * dpr; tipCv.style.width = W + 'px'; tipCv.style.height = H + 'px';
+  tctx.fillStyle = PAPER; tctx.fillRect(0, 0, tipCv.width, tipCv.height);
+  if (im) { const k = Math.min(tipCv.width / im.width, tipCv.height / im.height); tctx.drawImage(im, (tipCv.width - im.width * k) / 2, (tipCv.height - im.height * k) / 2, im.width * k, im.height * k); }
+}
+$('scrub').addEventListener('input', (e) => { if (!doc) return; showTip(); jump(spreadOf(+e.target.value - 1)); });
+$('scrub').addEventListener('pointerup', () => { tip.style.display = 'none'; });
+$('scrub').addEventListener('change', () => { tip.style.display = 'none'; });
+$('scrub').addEventListener('blur', () => { tip.style.display = 'none'; });
+
+// drag and drop
+let dragDepth = 0;
+addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; stage.classList.add('over'); });
+addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; stage.classList.remove('over'); } });
+addEventListener('dragover', (e) => e.preventDefault());
+addEventListener('drop', (e) => {
+  e.preventDefault(); dragDepth = 0; stage.classList.remove('over');
+  const f = e.dataTransfer && e.dataTransfer.files[0];
+  if (f) openFile(f);
+});
+
+// start the decoders early so the first open is instant
+spawn(nCores);
+rebuild(0);
+}
+</script>
+</body>
+</html>
